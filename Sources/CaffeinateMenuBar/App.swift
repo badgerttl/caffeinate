@@ -1,12 +1,53 @@
 import AppKit
 
+private enum WakeMode: String, CaseIterable {
+    case mac
+    case screen
+
+    var title: String {
+        switch self {
+        case .mac: "Keep Mac awake"
+        case .screen: "Keep screen on"
+        }
+    }
+
+    var arguments: [String] {
+        switch self {
+        case .mac: ["-i"]
+        case .screen: ["-di"]
+        }
+    }
+}
+
+private enum TimerPreset: Int, CaseIterable {
+    case untilTurnedOff = 0
+    case thirtyMinutes = 1800
+    case oneHour = 3600
+    case twoHours = 7200
+
+    var title: String {
+        switch self {
+        case .untilTurnedOff: "Until turned off"
+        case .thirtyMinutes: "30 minutes"
+        case .oneHour: "1 hour"
+        case .twoHours: "2 hours"
+        }
+    }
+}
+
 @MainActor
 final class CaffeinateApp: NSObject, NSApplicationDelegate {
     private let statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
     private var caffeinateProcess: Process?
+    private var activeMode: WakeMode?
+    private var endTime: Date?
+    private var selectedMode = WakeMode(rawValue: UserDefaults.standard.string(forKey: "selectedMode") ?? "") ?? .mac
+    private var selectedTimer = TimerPreset(rawValue: UserDefaults.standard.integer(forKey: "selectedTimer")) ?? .untilTurnedOff
     private let menu = NSMenu()
     private let toggleItem = NSMenuItem(title: "Start Caffeinate", action: #selector(toggle), keyEquivalent: "")
     private let stateItem = NSMenuItem(title: "Caffeinate is off", action: nil, keyEquivalent: "")
+    private var modeItems: [WakeMode: NSMenuItem] = [:]
+    private var timerItems: [TimerPreset: NSMenuItem] = [:]
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.accessory)
@@ -20,6 +61,28 @@ final class CaffeinateApp: NSObject, NSApplicationDelegate {
         toggleItem.target = self
         menu.addItem(stateItem)
         menu.addItem(toggleItem)
+        menu.addItem(.separator())
+
+        for mode in WakeMode.allCases {
+            let item = NSMenuItem(title: mode.title, action: #selector(selectMode(_:)), keyEquivalent: "")
+            item.target = self
+            item.representedObject = mode.rawValue
+            menu.addItem(item)
+            modeItems[mode] = item
+        }
+
+        let timerMenu = NSMenu()
+        for timer in TimerPreset.allCases {
+            let item = NSMenuItem(title: timer.title, action: #selector(selectTimer(_:)), keyEquivalent: "")
+            item.target = self
+            item.representedObject = timer.rawValue
+            timerMenu.addItem(item)
+            timerItems[timer] = item
+        }
+        let timerItem = NSMenuItem(title: "Stop after", action: nil, keyEquivalent: "")
+        timerItem.submenu = timerMenu
+        menu.addItem(timerItem)
+
         menu.addItem(.separator())
         menu.addItem(NSMenuItem(title: "Quit Caffeinate", action: #selector(quit), keyEquivalent: ""))
         menu.items.last?.target = self
@@ -43,19 +106,42 @@ final class CaffeinateApp: NSObject, NSApplicationDelegate {
         if caffeinateProcess != nil {
             stopCaffeinate()
         } else {
-            startCaffeinate()
+            startCaffeinate(mode: selectedMode)
         }
         updateAppearance()
     }
 
-    private func startCaffeinate() {
+    @objc private func selectMode(_ sender: NSMenuItem) {
+        guard let rawValue = sender.representedObject as? String,
+              let mode = WakeMode(rawValue: rawValue) else { return }
+        selectedMode = mode
+        UserDefaults.standard.set(mode.rawValue, forKey: "selectedMode")
+        startCaffeinate(mode: mode)
+        updateAppearance()
+    }
+
+    @objc private func selectTimer(_ sender: NSMenuItem) {
+        guard let seconds = sender.representedObject as? Int,
+              let timer = TimerPreset(rawValue: seconds) else { return }
+        selectedTimer = timer
+        UserDefaults.standard.set(timer.rawValue, forKey: "selectedTimer")
+        if let activeMode {
+            startCaffeinate(mode: activeMode)
+        }
+        updateAppearance()
+    }
+
+    private func startCaffeinate(mode: WakeMode) {
+        stopCaffeinate()
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/usr/bin/caffeinate")
-        process.arguments = ["-di"]
+        process.arguments = mode.arguments + (selectedTimer.rawValue == 0 ? [] : ["-t", String(selectedTimer.rawValue)])
         process.terminationHandler = { [weak self] finishedProcess in
             DispatchQueue.main.async { [weak self] in
                 guard let self, self.caffeinateProcess === finishedProcess else { return }
                 self.caffeinateProcess = nil
+                self.activeMode = nil
+                self.endTime = nil
                 self.updateAppearance()
             }
         }
@@ -63,6 +149,8 @@ final class CaffeinateApp: NSObject, NSApplicationDelegate {
         do {
             try process.run()
             caffeinateProcess = process
+            activeMode = mode
+            endTime = selectedTimer.rawValue == 0 ? nil : Date(timeIntervalSinceNow: TimeInterval(selectedTimer.rawValue))
         } catch {
             let alert = NSAlert()
             alert.messageText = "Could not start Caffeinate"
@@ -74,23 +162,33 @@ final class CaffeinateApp: NSObject, NSApplicationDelegate {
     private func stopCaffeinate() {
         let process = caffeinateProcess
         caffeinateProcess = nil
+        activeMode = nil
+        endTime = nil
         if process?.isRunning == true {
             process?.terminate()
         }
     }
 
     private func updateAppearance() {
-        let isActive = caffeinateProcess != nil
-        statusItem.button?.image = mugImage(filled: isActive)
-        statusItem.button?.toolTip = isActive
-            ? "Caffeinate is on. Click to turn it off; right-click for options."
-            : "Caffeinate is off. Click to turn it on; right-click for options."
-        statusItem.button?.setAccessibilityLabel(isActive ? "Caffeinate on" : "Caffeinate off")
-        stateItem.title = isActive ? "Caffeinate is on" : "Caffeinate is off"
-        toggleItem.title = isActive ? "Stop Caffeinate" : "Start Caffeinate"
+        let isActive = activeMode != nil
+        statusItem.button?.image = mugImage(filled: isActive, steam: isActive)
+        let status = activeMode?.title ?? "Caffeinate is off"
+        let statusWithTimer = endTime.map {
+            "\(status) until \(DateFormatter.localizedString(from: $0, dateStyle: .none, timeStyle: .short))"
+        } ?? status
+        statusItem.button?.toolTip = "\(statusWithTimer). Click to toggle; right-click for options."
+        statusItem.button?.setAccessibilityLabel(statusWithTimer)
+        stateItem.title = statusWithTimer
+        toggleItem.title = isActive ? "Turn off" : "Turn on"
+        for (mode, item) in modeItems {
+            item.state = selectedMode == mode ? .on : .off
+        }
+        for (timer, item) in timerItems {
+            item.state = selectedTimer == timer ? .on : .off
+        }
     }
 
-    private func mugImage(filled: Bool) -> NSImage {
+    private func mugImage(filled: Bool, steam: Bool) -> NSImage {
         let image = NSImage(size: NSSize(width: 22, height: 22), flipped: false) { _ in
             NSColor.black.setStroke()
             NSColor.black.setFill()
@@ -121,7 +219,7 @@ final class CaffeinateApp: NSObject, NSApplicationDelegate {
             saucer.lineCapStyle = .round
             saucer.stroke()
 
-            if filled {
+            if steam {
                 for x in [7.5, 11.5] {
                     let steam = NSBezierPath()
                     steam.move(to: NSPoint(x: x, y: 16.5))
