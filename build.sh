@@ -12,7 +12,7 @@ sdk="$(xcrun --sdk macosx --show-sdk-path)"
 if [ -d /Library/Developer/CommandLineTools/SDKs/MacOSX26.5.sdk ]; then
     sdk=/Library/Developer/CommandLineTools/SDKs/MacOSX26.5.sdk
 fi
-swiftc -parse-as-library -target "$(uname -m)-apple-macos13.0" -sdk "$sdk" -framework AppKit Sources/CaffeinateMenuBar/App.swift -o "$app/Contents/MacOS/CaffeinateMenuBar"
+swiftc -parse-as-library -target "$(uname -m)-apple-macos13.0" -sdk "$sdk" -framework AppKit -framework ServiceManagement Sources/CaffeinateMenuBar/ActivityState.swift Sources/CaffeinateMenuBar/App.swift -o "$app/Contents/MacOS/CaffeinateMenuBar"
 swiftc -sdk "$sdk" -framework AppKit Sources/CaffeinateMenuBar/GenerateIcon.swift -o .build/generate-icon
 .build/generate-icon .build/AppIcon-1024.png
 iconset=.build/AppIcon.iconset

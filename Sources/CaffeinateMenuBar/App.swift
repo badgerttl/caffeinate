@@ -1,4 +1,6 @@
 import AppKit
+import ServiceManagement
+import UniformTypeIdentifiers
 
 private enum WakeMode: String, CaseIterable {
     case mac
@@ -35,157 +37,430 @@ private enum TimerPreset: Int, CaseIterable {
     }
 }
 
+private struct TrackedApplication: Codable {
+    let bundleID: String
+    let name: String
+}
+
 @MainActor
 final class CaffeinateApp: NSObject, NSApplicationDelegate {
+    private let defaults = UserDefaults.standard
     private let statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
     private var caffeinateProcess: Process?
     private var activeMode: WakeMode?
-    private var endTime: Date?
     private var selectedMode = WakeMode(rawValue: UserDefaults.standard.string(forKey: "selectedMode") ?? "") ?? .mac
-    private var selectedTimer = TimerPreset(rawValue: UserDefaults.standard.integer(forKey: "selectedTimer")) ?? .untilTurnedOff
-    private let menu = NSMenu()
-    private let toggleItem = NSMenuItem(title: "Start Caffeinate", action: #selector(toggle), keyEquivalent: "")
-    private let stateItem = NSMenuItem(title: "Caffeinate is off", action: nil, keyEquivalent: "")
-    private var modeItems: [WakeMode: NSMenuItem] = [:]
+    private var selectedDuration = WakeDuration(seconds: UserDefaults.standard.integer(forKey: "selectedTimer"))
     private var timerItems: [TimerPreset: NSMenuItem] = [:]
+    private var saveTicks = 0
+    private var activity = ActivityState(now: Date())
+    private var trackedApps: [TrackedApplication] = []
+    private var runningAppIDs: Set<String> = []
+    private var appMenuSnapshot: [String] = []
+
+    private var currentAppMenuSnapshot: [String] {
+        [String(activity.appWakeEnabled)] + trackedApps.map {
+            $0.bundleID + (runningAppIDs.contains($0.bundleID) ? ":open" : ":closed")
+        }
+    }
+    private var ticker: Timer?
+    private var sleeping = false
+    private var processError: String?
+    private let menu = NSMenu()
+    private let appMenu = NSMenu()
+    private let customDurationItem = NSMenuItem(title: "Custom…", action: nil, keyEquivalent: "")
+    private let loginItem = NSMenuItem(title: "Launch at login", action: nil, keyEquivalent: "")
+    private let loginSettingsItem = NSMenuItem(title: "Allow launch at login…", action: nil, keyEquivalent: "")
+    private let stopAfterItem = NSMenuItem(title: "Stop after", action: nil, keyEquivalent: "")
+    private let appsItem = NSMenuItem(title: "App-based wake", action: nil, keyEquivalent: "")
+    private let stateItem = NSMenuItem(title: "Caffeinate is off", action: nil, keyEquivalent: "")
+    private let toggleItem = NSMenuItem(title: "Turn on", action: nil, keyEquivalent: "")
+    private let awakeStatsItem = NSMenuItem(title: "", action: nil, keyEquivalent: "")
+    private var modeItems: [WakeMode: NSMenuItem] = [:]
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.accessory)
+        if let data = defaults.data(forKey: "dailyStats"), let stats = try? JSONDecoder().decode([String: DailyStats].self, from: data) {
+            activity = ActivityState(now: Date(), stats: stats)
+        }
+        if let data = defaults.data(forKey: "trackedApps"), let apps = try? JSONDecoder().decode([TrackedApplication].self, from: data) {
+            trackedApps = apps
+        }
+        activity.appWakeEnabled = defaults.bool(forKey: "appWakeEnabled")
 
         guard let button = statusItem.button else { return }
         button.target = self
         button.action = #selector(statusItemClicked)
         button.sendAction(on: [.leftMouseUp, .rightMouseUp])
-
-        stateItem.isEnabled = false
-        toggleItem.target = self
+        menu.autoenablesItems = false
         menu.addItem(stateItem)
-        menu.addItem(toggleItem)
+        configure(toggleItem, action: #selector(toggle), in: menu)
         menu.addItem(.separator())
-
         for mode in WakeMode.allCases {
-            let item = NSMenuItem(title: mode.title, action: #selector(selectMode(_:)), keyEquivalent: "")
-            item.target = self
+            let item = addItem(mode.title, action: #selector(selectMode(_:)), to: menu)
             item.representedObject = mode.rawValue
-            menu.addItem(item)
             modeItems[mode] = item
         }
-
+        menu.addItem(.separator())
         let timerMenu = NSMenu()
+        timerMenu.autoenablesItems = false
+        stopAfterItem.submenu = timerMenu
+        menu.addItem(stopAfterItem)
         for timer in TimerPreset.allCases {
-            let item = NSMenuItem(title: timer.title, action: #selector(selectTimer(_:)), keyEquivalent: "")
-            item.target = self
+            let item = addItem(timer.title, action: #selector(selectTimer(_:)), to: timerMenu)
             item.representedObject = timer.rawValue
-            timerMenu.addItem(item)
             timerItems[timer] = item
         }
-        let timerItem = NSMenuItem(title: "Stop after", action: nil, keyEquivalent: "")
-        timerItem.submenu = timerMenu
-        menu.addItem(timerItem)
+        timerMenu.addItem(.separator())
+        configure(customDurationItem, action: #selector(selectCustomDuration), in: timerMenu)
+        menu.addItem(.separator())
+        appMenu.autoenablesItems = false
+        appsItem.submenu = appMenu
+        menu.addItem(appsItem)
+        rebuildAppMenu()
 
         menu.addItem(.separator())
-        menu.addItem(NSMenuItem(title: "Quit Caffeinate", action: #selector(quit), keyEquivalent: ""))
-        menu.items.last?.target = self
+        menu.addItem(awakeStatsItem)
+        menu.addItem(.separator())
+        configure(loginItem, action: #selector(toggleLaunchAtLogin), in: menu)
+        configure(loginSettingsItem, action: #selector(openLoginSettings), in: menu)
+        menu.addItem(.separator())
+        addItem("Quit Caffeinate", action: #selector(quit), to: menu)
 
-        updateAppearance()
+        let workspace = NSWorkspace.shared.notificationCenter
+        for name in [NSWorkspace.didLaunchApplicationNotification, NSWorkspace.didTerminateApplicationNotification] {
+            workspace.addObserver(self, selector: #selector(appsChanged), name: name, object: nil)
+        }
+        workspace.addObserver(self, selector: #selector(willSleep), name: NSWorkspace.willSleepNotification, object: nil)
+        workspace.addObserver(self, selector: #selector(didWake), name: NSWorkspace.didWakeNotification, object: nil)
+        updateRunningApps()
+        reconcile(now: Date())
+        let timer = Timer(timeInterval: 1, target: self, selector: #selector(tick), userInfo: nil, repeats: true)
+        RunLoop.main.add(timer, forMode: .common)
+        ticker = timer
     }
 
     func applicationWillTerminate(_ notification: Notification) {
-        stopCaffeinate()
+        activity.advance(now: Date())
+        save()
+        ticker?.invalidate()
+        NSWorkspace.shared.notificationCenter.removeObserver(self)
+        stopProcess()
+    }
+
+    @discardableResult private func addItem(_ title: String, action: Selector, to menu: NSMenu) -> NSMenuItem {
+        let item = NSMenuItem(title: title, action: action, keyEquivalent: "")
+        configure(item, action: action, in: menu)
+        return item
+    }
+
+    private func configure(_ item: NSMenuItem, action: Selector, in menu: NSMenu) {
+        item.action = action
+        item.target = self
+        menu.addItem(item)
+    }
+
+    private func submenu(_ title: String, in menu: NSMenu) -> NSMenu {
+        let child = NSMenu()
+        child.autoenablesItems = false
+        let item = NSMenuItem(title: title, action: nil, keyEquivalent: "")
+        item.submenu = child
+        menu.addItem(item)
+        return child
     }
 
     @objc private func statusItemClicked() {
         if NSApp.currentEvent?.type == .rightMouseUp {
+            tick()
+            rebuildAppMenu()
             menu.popUp(positioning: nil, at: .zero, in: statusItem.button)
-        } else {
-            toggle()
-        }
+        } else { toggle() }
+    }
+
+    private func change(_ action: (inout ActivityState, Date) -> Void) {
+        let now = Date()
+        activity.advance(now: now)
+        action(&activity, now)
+        processError = nil
+        reconcile(now: now)
+        save()
+    }
+
+    @objc private func tick() {
+        guard !sleeping else { return }
+        let now = Date()
+        activity.advance(now: now)
+        updateRunningApps()
+        reconcile(now: now)
+        saveTicks += 1
+        if saveTicks >= 15 { save(); saveTicks = 0 }
     }
 
     @objc private func toggle() {
-        if caffeinateProcess != nil {
-            stopCaffeinate()
-        } else {
-            startCaffeinate(mode: selectedMode)
+        let stop = activity.hasSession || caffeinateProcess != nil
+        change { state, now in
+            if stop { state.stopAll() } else { state.startManual(seconds: selectedDuration.seconds, now: now) }
         }
-        updateAppearance()
     }
 
     @objc private func selectMode(_ sender: NSMenuItem) {
-        guard let rawValue = sender.representedObject as? String,
-              let mode = WakeMode(rawValue: rawValue) else { return }
+        guard let raw = sender.representedObject as? String, let mode = WakeMode(rawValue: raw) else { return }
         selectedMode = mode
-        UserDefaults.standard.set(mode.rawValue, forKey: "selectedMode")
-        startCaffeinate(mode: mode)
-        updateAppearance()
+        defaults.set(raw, forKey: "selectedMode")
+        change { state, now in
+            if !state.hasSession { state.startManual(seconds: selectedDuration.seconds, now: now) }
+        }
+    }
+
+    private func setDuration(_ duration: WakeDuration) {
+        selectedDuration = duration
+        defaults.set(duration.seconds, forKey: "selectedTimer")
+        change { state, now in
+            if state.hasSession { state.startManual(seconds: duration.seconds, now: now) }
+        }
     }
 
     @objc private func selectTimer(_ sender: NSMenuItem) {
         guard let seconds = sender.representedObject as? Int,
-              let timer = TimerPreset(rawValue: seconds) else { return }
-        selectedTimer = timer
-        UserDefaults.standard.set(timer.rawValue, forKey: "selectedTimer")
-        if let activeMode {
-            startCaffeinate(mode: activeMode)
+              TimerPreset(rawValue: seconds) != nil else { return }
+        setDuration(WakeDuration(seconds: seconds))
+    }
+
+    @objc private func selectCustomDuration() {
+        let alert = NSAlert()
+        alert.messageText = "Keep awake for how many minutes?"
+        alert.informativeText = "Enter a whole number from 1 to \(WakeDuration.maximumMinutes)."
+        alert.addButton(withTitle: "Set duration")
+        alert.addButton(withTitle: "Cancel")
+        let input = NSTextField(frame: NSRect(x: 0, y: 0, width: 240, height: 24))
+        input.stringValue = String(selectedDuration.seconds > 0 ? selectedDuration.seconds / 60 : 30)
+        input.setAccessibilityLabel("Duration in minutes")
+        alert.accessoryView = input
+        alert.window.initialFirstResponder = input
+        NSApp.activate(ignoringOtherApps: true)
+        while alert.runModal() == .alertFirstButtonReturn {
+            guard let duration = WakeDuration(minutesText: input.stringValue) else {
+                alert.informativeText = "Use a whole number from 1 to \(WakeDuration.maximumMinutes) minutes."
+                continue
+            }
+            setDuration(duration)
+            return
+        }
+    }
+
+    @objc private func toggleLaunchAtLogin() {
+        do {
+            switch SMAppService.mainApp.status {
+            case .enabled, .requiresApproval: try SMAppService.mainApp.unregister()
+            default: try SMAppService.mainApp.register()
+            }
+        } catch {
+            let alert = NSAlert()
+            alert.messageText = "Could not change launch at login"
+            alert.informativeText = error.localizedDescription
+            NSApp.activate(ignoringOtherApps: true)
+            alert.runModal()
         }
         updateAppearance()
     }
 
-    private func startCaffeinate(mode: WakeMode) {
-        stopCaffeinate()
+    @objc private func openLoginSettings() {
+        SMAppService.openSystemSettingsLoginItems()
+    }
+
+    @objc private func toggleAppWake() {
+        change { state, _ in state.appWakeEnabled.toggle() }
+        rebuildAppMenu()
+    }
+
+    @objc private func chooseApps() {
+        let panel = NSOpenPanel()
+        panel.title = "Choose apps to keep your Mac awake"
+        panel.prompt = "Add apps"
+        panel.directoryURL = URL(fileURLWithPath: "/Applications")
+        panel.allowedContentTypes = [.applicationBundle]
+        panel.allowsMultipleSelection = true
+        panel.canChooseDirectories = false
+        NSApp.activate(ignoringOtherApps: true)
+        guard panel.runModal() == .OK else { return }
+        for url in panel.urls {
+            guard let bundle = Bundle(url: url), let id = bundle.bundleIdentifier,
+                  id != Bundle.main.bundleIdentifier, !trackedApps.contains(where: { $0.bundleID == id }) else { continue }
+            let name = (bundle.object(forInfoDictionaryKey: "CFBundleDisplayName") as? String)
+                ?? (bundle.object(forInfoDictionaryKey: "CFBundleName") as? String)
+                ?? url.deletingPathExtension().lastPathComponent
+            trackedApps.append(TrackedApplication(bundleID: id, name: name))
+        }
+        trackedApps.sort { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
+        // Adding an app enables the rule. Turn off pauses it without losing the list.
+        change { state, _ in state.appWakeEnabled = !trackedApps.isEmpty }
+        appsChanged()
+        rebuildAppMenu()
+    }
+
+    @objc private func removeApp(_ sender: NSButton) {
+        guard let id = sender.identifier?.rawValue else { return }
+        trackedApps.removeAll { $0.bundleID == id }
+        appsChanged()
+        save()
+        rebuildAppMenu()
+    }
+
+    private func rebuildAppMenu() {
+        appMenu.removeAllItems()
+        let enabled = addItem("Enable app-based wake", action: #selector(toggleAppWake), to: appMenu)
+        enabled.state = activity.appWakeEnabled ? .on : .off
+        addItem("Choose apps…", action: #selector(chooseApps), to: appMenu)
+        appMenuSnapshot = currentAppMenuSnapshot
+        if !trackedApps.isEmpty { appMenu.addItem(.separator()) }
+        for app in trackedApps {
+            let row = NSView(frame: NSRect(x: 0, y: 0, width: 280, height: 28))
+            let icon = NSImageView(frame: NSRect(x: 20, y: 6, width: 16, height: 16))
+            if let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: app.bundleID) {
+                icon.image = NSWorkspace.shared.icon(forFile: url.path)
+            } else {
+                icon.image = NSImage(named: NSImage.applicationIconName)
+            }
+            icon.imageScaling = .scaleProportionallyUpOrDown
+            row.addSubview(icon)
+            let running = runningAppIDs.contains(app.bundleID)
+            let label = NSTextField(labelWithString: app.name + (running ? " (open)" : ""))
+            label.frame = NSRect(x: 44, y: 5, width: 198, height: 18)
+            label.lineBreakMode = .byTruncatingTail
+            row.addSubview(label)
+            let remove = NSButton(title: "×", target: self, action: #selector(removeApp(_:)))
+            remove.frame = NSRect(x: 248, y: 2, width: 26, height: 24)
+            remove.isBordered = false
+            remove.font = .systemFont(ofSize: 18)
+            remove.identifier = NSUserInterfaceItemIdentifier(app.bundleID)
+            remove.toolTip = "Remove \(app.name)"
+            remove.setAccessibilityLabel("Remove \(app.name)")
+            row.addSubview(remove)
+            let item = NSMenuItem(title: app.name, action: nil, keyEquivalent: "")
+            item.view = row
+            appMenu.addItem(item)
+        }
+    }
+
+    @objc private func appsChanged() {
+        let now = Date()
+        activity.advance(now: now)
+        updateRunningApps()
+        processError = nil
+        reconcile(now: now)
+        save()
+    }
+
+    private func updateRunningApps() {
+        let ids = Set(NSWorkspace.shared.runningApplications.filter { !$0.isTerminated }.compactMap(\.bundleIdentifier))
+        runningAppIDs = ids
+        activity.runningApps = trackedApps.filter { ids.contains($0.bundleID) }.map(\.name)
+    }
+
+    @objc private func willSleep() {
+        tick()
+        activity.setAwake(false, now: Date())
+        sleeping = true
+        save()
+    }
+
+    @objc private func didWake() {
+        sleeping = false
+        activity.setAwake(false, now: Date())
+        updateRunningApps()
+        tick()
+    }
+
+    private func reconcile(now: Date) {
+        if activity.wantsAwake {
+            if caffeinateProcess == nil || activeMode != selectedMode {
+                stopProcess()
+                if processError == nil { startProcess() }
+            }
+        } else { stopProcess() }
+        activity.setAwake(caffeinateProcess?.isRunning == true && !sleeping, now: now)
+        updateAppearance()
+    }
+
+    private func startProcess() {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/usr/bin/caffeinate")
-        process.arguments = mode.arguments + (selectedTimer.rawValue == 0 ? [] : ["-t", String(selectedTimer.rawValue)])
-        process.terminationHandler = { [weak self] finishedProcess in
+        // The parent PID also releases assertions if this app crashes or is killed.
+        process.arguments = selectedMode.arguments + ["-w", String(ProcessInfo.processInfo.processIdentifier)]
+        process.terminationHandler = { [weak self] finished in
             DispatchQueue.main.async { [weak self] in
-                guard let self, self.caffeinateProcess === finishedProcess else { return }
+                guard let self, self.caffeinateProcess === finished else { return }
+                let now = Date()
+                self.activity.advance(now: now)
                 self.caffeinateProcess = nil
                 self.activeMode = nil
-                self.endTime = nil
+                self.activity.setAwake(false, now: now)
+                self.processError = "Caffeinate stopped unexpectedly. Choose a mode to retry."
+                self.save()
                 self.updateAppearance()
             }
         }
-
         do {
             try process.run()
             caffeinateProcess = process
-            activeMode = mode
-            endTime = selectedTimer.rawValue == 0 ? nil : Date(timeIntervalSinceNow: TimeInterval(selectedTimer.rawValue))
-        } catch {
-            let alert = NSAlert()
-            alert.messageText = "Could not start Caffeinate"
-            alert.informativeText = error.localizedDescription
-            alert.runModal()
-        }
+            activeMode = selectedMode
+        } catch { processError = "Could not start Caffeinate: \(error.localizedDescription)" }
     }
 
-    private func stopCaffeinate() {
+    private func stopProcess() {
         let process = caffeinateProcess
         caffeinateProcess = nil
         activeMode = nil
-        endTime = nil
-        if process?.isRunning == true {
-            process?.terminate()
-        }
+        if process?.isRunning == true { process?.terminate() }
+    }
+
+    private func save() {
+        if let data = try? JSONEncoder().encode(activity.stats) { defaults.set(data, forKey: "dailyStats") }
+        if let data = try? JSONEncoder().encode(trackedApps) { defaults.set(data, forKey: "trackedApps") }
+        defaults.set(activity.appWakeEnabled, forKey: "appWakeEnabled")
     }
 
     private func updateAppearance() {
-        let isActive = activeMode != nil
+        if appMenuSnapshot != currentAppMenuSnapshot { rebuildAppMenu() }
+        let isActive = caffeinateProcess?.isRunning == true
+        appsItem.state = activity.appWakeEnabled ? .on : .off
+        stopAfterItem.state = selectedDuration.seconds == 0 ? .off : .on
+        stopAfterItem.title = "Stop after: \(selectedDuration.title.lowercased())"
+        let custom = TimerPreset(rawValue: selectedDuration.seconds) == nil
+        customDurationItem.state = custom ? .on : .off
+        customDurationItem.title = custom ? "Custom: \(selectedDuration.seconds / 60) minutes…" : "Custom…"
+        let loginStatus = SMAppService.mainApp.status
+        loginItem.state = loginStatus == .enabled ? .on : (loginStatus == .requiresApproval ? .mixed : .off)
+        loginItem.title = loginStatus == .requiresApproval ? "Launch at login (approval needed)" : "Launch at login"
+        loginSettingsItem.isHidden = loginStatus != .requiresApproval
+        var countdown = ""
+        if isActive, activity.manualActive, let deadline = activity.manualDeadline {
+            let seconds = max(0, Int(ceil(deadline.timeIntervalSinceNow)))
+            countdown = String(format: "%d:%02d", seconds / 60, seconds % 60)
+        }
+        var sources: [String] = []
+        if activity.manualActive {
+            sources.append(countdown.isEmpty ? "Manual wake" : "Timed wake · \(countdown) left")
+        }
+        if activity.appWakeEnabled && !activity.runningApps.isEmpty {
+            sources.append("Awake via \(activity.runningApps.joined(separator: ", "))")
+        }
+        var status = "Caffeinate is off"
+        if isActive { status = sources.joined(separator: " • ") }
+        else if activity.appWakeEnabled { status = "Waiting for selected apps" }
+        if let processError { status = processError }
+        statusItem.length = countdown.isEmpty ? NSStatusItem.squareLength : NSStatusItem.variableLength
+        statusItem.button?.title = countdown.isEmpty ? "" : " \(countdown)"
+        statusItem.button?.font = .monospacedDigitSystemFont(ofSize: NSFont.systemFontSize, weight: .regular)
+        for (timer, item) in timerItems { item.state = selectedDuration.seconds == timer.rawValue ? .on : .off }
         statusItem.button?.image = mugImage(filled: isActive, steam: isActive)
-        let status = activeMode?.title ?? "Caffeinate is off"
-        let statusWithTimer = endTime.map {
-            "\(status) until \(DateFormatter.localizedString(from: $0, dateStyle: .none, timeStyle: .short))"
-        } ?? status
-        statusItem.button?.toolTip = "\(statusWithTimer). Click to toggle; right-click for options."
-        statusItem.button?.setAccessibilityLabel(statusWithTimer)
-        stateItem.title = statusWithTimer
-        toggleItem.title = isActive ? "Turn off" : "Turn on"
-        for (mode, item) in modeItems {
-            item.state = selectedMode == mode ? .on : .off
-        }
-        for (timer, item) in timerItems {
-            item.state = selectedTimer == timer ? .on : .off
-        }
+        statusItem.button?.toolTip = "\(status). Click to toggle; right-click for options."
+        statusItem.button?.setAccessibilityLabel(status)
+        stateItem.title = status
+        toggleItem.title = activity.hasSession || isActive ? "Turn off all wake sessions" : "Turn on"
+        for (mode, item) in modeItems { item.state = selectedMode == mode ? .on : .off }
+        let stats = activity.today(now: Date())
+        let minutes = Int(stats.awakeSeconds / 60)
+        awakeStatsItem.title = "Awake: \(minutes / 60)h \(minutes % 60)m"
     }
 
     private func mugImage(filled: Bool, steam: Bool) -> NSImage {
@@ -236,9 +511,7 @@ final class CaffeinateApp: NSObject, NSApplicationDelegate {
         return image
     }
 
-    @objc private func quit() {
-        NSApp.terminate(nil)
-    }
+    @objc private func quit() { NSApp.terminate(nil) }
 }
 
 @main
